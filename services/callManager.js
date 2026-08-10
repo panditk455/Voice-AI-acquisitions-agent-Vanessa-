@@ -1,81 +1,116 @@
+const db = require('./db');
 const logger = require('../utils/logger');
 
-// In-memory storage for call states (use a database in production)
-const calls = new Map();
-const callResults = [];
+// Cap how many completed calls we keep, so the database doesn't grow forever.
+const MAX_STORED_CALLS = 1000;
+
+function rowToCall(row) {
+  if (!row) return undefined;
+
+  const transcript = db
+    .prepare('SELECT speaker, text, timestamp FROM transcripts WHERE callSid = ? ORDER BY id ASC')
+    .all(row.callSid)
+    .map(t => ({ ...t, timestamp: new Date(t.timestamp) }));
+
+  return {
+    callSid: row.callSid,
+    phoneNumber: row.phoneNumber,
+    startTime: new Date(row.startTime),
+    endTime: row.endTime ? new Date(row.endTime) : undefined,
+    duration: row.duration ?? undefined,
+    status: row.status,
+    qualified: !!row.qualified,
+    intent: row.intent,
+    endReason: row.endReason ?? undefined,
+    details: JSON.parse(row.details),
+    transcript
+  };
+}
 
 class CallManager {
   createCall(callSid, phoneNumber) {
-    const call = {
-      callSid,
-      phoneNumber,
-      startTime: new Date(),
-      transcript: [],
-      status: 'active',
-      qualified: false,
-      intent: 'unknown',
-      details: {}
-    };
-    calls.set(callSid, call);
+    db.prepare(
+      `INSERT INTO calls (callSid, phoneNumber, startTime, status, qualified, intent, details)
+       VALUES (?, ?, ?, 'active', 0, 'unknown', '{}')`
+    ).run(callSid, phoneNumber, Date.now());
+
     logger.info(`Created call ${callSid} for ${phoneNumber}`);
-    return call;
+    return this.getCall(callSid);
   }
 
   getCall(callSid) {
-    return calls.get(callSid);
+    const row = db.prepare('SELECT * FROM calls WHERE callSid = ?').get(callSid);
+    return rowToCall(row);
   }
 
   addTranscript(callSid, speaker, text) {
-    const call = calls.get(callSid);
-    if (call) {
-      call.transcript.push({
-        speaker,
-        text,
-        timestamp: new Date()
-      });
-    }
+    const exists = db.prepare('SELECT 1 FROM calls WHERE callSid = ?').get(callSid);
+    if (!exists) return;
+
+    db.prepare(
+      'INSERT INTO transcripts (callSid, speaker, text, timestamp) VALUES (?, ?, ?, ?)'
+    ).run(callSid, speaker, text, Date.now());
   }
 
   updateCallDetails(callSid, updates) {
-    const call = calls.get(callSid);
-    if (call) {
-      Object.assign(call.details, updates);
-      logger.info(`Updated call ${callSid}`, updates);
-    }
+    const row = db.prepare('SELECT details FROM calls WHERE callSid = ?').get(callSid);
+    if (!row) return;
+
+    const details = { ...JSON.parse(row.details), ...updates };
+    db.prepare('UPDATE calls SET details = ? WHERE callSid = ?').run(JSON.stringify(details), callSid);
+    logger.info(`Updated call ${callSid}`, updates);
   }
 
   markQualified(callSid, qualified, intent) {
-    const call = calls.get(callSid);
-    if (call) {
-      call.qualified = qualified;
-      call.intent = intent;
+    const result = db
+      .prepare('UPDATE calls SET qualified = ?, intent = ? WHERE callSid = ?')
+      .run(qualified ? 1 : 0, intent, callSid);
+
+    if (result.changes) {
       logger.info(`Call ${callSid} marked as ${qualified ? 'qualified' : 'not qualified'} with intent: ${intent}`);
     }
   }
 
   endCall(callSid, reason) {
-    const call = calls.get(callSid);
-    if (call) {
-      call.endTime = new Date();
-      call.duration = Math.floor((call.endTime - call.startTime) / 1000);
-      call.status = 'completed';
-      call.endReason = reason;
-      
-      // Move to results
-      callResults.push(call);
-      calls.delete(callSid);
-      
-      logger.info(`Call ${callSid} ended: ${reason}. Duration: ${call.duration}s`);
-      return call;
-    }
+    const row = db.prepare('SELECT startTime FROM calls WHERE callSid = ?').get(callSid);
+    if (!row) return undefined;
+
+    const endTime = Date.now();
+    const duration = Math.floor((endTime - row.startTime) / 1000);
+
+    db.prepare(
+      `UPDATE calls SET status = 'completed', endTime = ?, duration = ?, endReason = ? WHERE callSid = ?`
+    ).run(endTime, duration, reason, callSid);
+
+    logger.info(`Call ${callSid} ended: ${reason}. Duration: ${duration}s`);
+
+    this.pruneOldResults();
+    return this.getCall(callSid);
+  }
+
+  pruneOldResults() {
+    const { count } = db.prepare(`SELECT COUNT(*) as count FROM calls WHERE status = 'completed'`).get();
+    if (count <= MAX_STORED_CALLS) return;
+
+    db.prepare(
+      `DELETE FROM calls WHERE callSid IN (
+         SELECT callSid FROM calls WHERE status = 'completed' ORDER BY startTime ASC LIMIT ?
+       )`
+    ).run(count - MAX_STORED_CALLS);
   }
 
   getAllResults() {
-    return callResults.sort((a, b) => b.startTime - a.startTime);
+    return db
+      .prepare(`SELECT * FROM calls WHERE status = 'completed' ORDER BY startTime DESC`)
+      .all()
+      .map(rowToCall);
   }
 
   getQualifiedLeads() {
-    return callResults.filter(call => call.qualified);
+    return db
+      .prepare(`SELECT * FROM calls WHERE status = 'completed' AND qualified = 1 ORDER BY startTime DESC`)
+      .all()
+      .map(rowToCall);
   }
 }
 

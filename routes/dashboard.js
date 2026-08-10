@@ -10,6 +10,26 @@ const twilioClient = twilio(
   process.env.TWILIO_AUTH_TOKEN
 );
 
+// These endpoints expose caller PII and can spend money on Twilio's dime (make-call,
+// batch-call), so require a shared-secret API key rather than being open to anyone
+// who reaches the server.
+function requireApiKey(req, res, next) {
+  const configuredKey = process.env.DASHBOARD_API_KEY;
+
+  if (!configuredKey) {
+    logger.error('DASHBOARD_API_KEY is not set; refusing dashboard request');
+    return res.status(503).json({ success: false, error: 'Dashboard API key is not configured on the server' });
+  }
+
+  if (req.header('x-api-key') !== configuredKey) {
+    return res.status(401).json({ success: false, error: 'Invalid or missing API key' });
+  }
+
+  next();
+}
+
+router.use(requireApiKey);
+
 // Get all call results
 router.get('/results', (req, res) => {
   try {

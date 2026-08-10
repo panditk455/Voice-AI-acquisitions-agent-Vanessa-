@@ -9,6 +9,10 @@ const logger = require('./utils/logger');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Required so req.protocol reflects the original https scheme when running behind
+// ngrok or a reverse proxy - Twilio signature validation depends on it.
+app.set('trust proxy', true);
+
 // Middleware
 app.use(cors());
 app.use(bodyParser.urlencoded({ extended: false }));

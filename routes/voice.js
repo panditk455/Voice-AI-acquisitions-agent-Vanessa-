@@ -2,10 +2,15 @@ const express = require('express');
 const twilio = require('twilio');
 const VoiceResponse = twilio.twiml.VoiceResponse;
 const callManager = require('../services/callManager');
-const aiService = require('../services/openai');
+const aiService = require('../services/claude');
 const logger = require('../utils/logger');
 
 const router = express.Router();
+
+// Reject requests that don't carry a valid Twilio signature, so this webhook can't be
+// driven by arbitrary callers who find the URL. Only disable for local curl testing.
+const validateTwilioSignature = process.env.VALIDATE_TWILIO_SIGNATURE !== 'false';
+router.use(twilio.webhook({ validate: validateTwilioSignature }));
 
 // Initial call webhook - Twilio hits this when call connects
 router.post('/incoming', async (req, res) => {
@@ -15,11 +20,11 @@ router.post('/incoming', async (req, res) => {
   try {
     // Create call record
     callManager.createCall(CallSid, To || From);
-    
+
     // Vanessa's opening line
     const greeting = "Hi! This is Vanessa calling from Homestead Acquisitions. " +
                     "Is this a good time to chat for just a minute about your property?";
-    
+
     callManager.addTranscript(CallSid, 'vanessa', greeting);
 
     // Use Gather to collect speech input
@@ -31,7 +36,7 @@ router.post('/incoming', async (req, res) => {
       speechModel: 'phone_call',
       enhanced: true
     });
-    
+
     gather.say({ voice: 'Polly.Joanna' }, greeting);
 
     // If no input, redirect to handle timeout
@@ -39,7 +44,7 @@ router.post('/incoming', async (req, res) => {
 
     res.type('text/xml');
     res.send(twiml.toString());
-    
+
   } catch (error) {
     logger.error('Error in incoming call handler', error);
     twiml.say("I'm sorry, we're experiencing technical difficulties. Goodbye.");
@@ -56,7 +61,7 @@ router.post('/process', async (req, res) => {
 
   try {
     const call = callManager.getCall(CallSid);
-    
+
     if (!call) {
       twiml.say("I'm sorry, something went wrong. Goodbye.");
       twiml.hangup();
@@ -70,7 +75,7 @@ router.post('/process', async (req, res) => {
 
     // Check call duration (soft limit at 150 seconds, hard limit at 180)
     const duration = Math.floor((Date.now() - call.startTime) / 1000);
-    
+
     if (duration > 180) {
       const closing = "I appreciate your time. Let me have someone call you back to continue this conversation. Have a great day!";
       twiml.say({ voice: 'Polly.Joanna' }, closing);
@@ -80,57 +85,56 @@ router.post('/process', async (req, res) => {
       return res.send(twiml.toString());
     }
 
-    // Analyze intent
-    const analysis = aiService.analyzeIntent(call.transcript);
-    
+    // Ask Claude for the next reply plus any structured intent/details it can now infer,
+    // via tool use (record_lead_details / classify_call_outcome). See services/claude.js.
+    const updatedCall = callManager.getCall(CallSid);
+    const turn = await aiService.processTurn(updatedCall.transcript);
+
+    if (Object.keys(turn.details).length > 0) {
+      callManager.updateCallDetails(CallSid, turn.details);
+    }
+    if (turn.intent) {
+      callManager.markQualified(CallSid, !!turn.qualified, turn.intent);
+    }
+
     // Handle do not call requests immediately
-    if (analysis.intent === 'do_not_call') {
+    if (turn.intent === 'do_not_call') {
       const response = "I completely understand. I'll make sure we remove your number from our list right away. Have a great day!";
       twiml.say({ voice: 'Polly.Joanna' }, response);
       twiml.hangup();
-      callManager.markQualified(CallSid, false, 'do_not_call');
       callManager.endCall(CallSid, 'do_not_call');
       res.type('text/xml');
       return res.send(twiml.toString());
     }
 
     // Handle not interested
-    if (analysis.intent === 'not_interested') {
+    if (turn.intent === 'not_interested') {
       const response = "No problem at all! If anything changes down the road, feel free to reach out. Have a wonderful day!";
       twiml.say({ voice: 'Polly.Joanna' }, response);
       twiml.hangup();
-      callManager.markQualified(CallSid, false, 'not_interested');
       callManager.endCall(CallSid, 'not_interested');
       res.type('text/xml');
       return res.send(twiml.toString());
     }
 
-    // Generate AI response
-    const aiResponse = await aiService.generateResponse(call.transcript, call.details);
-    callManager.addTranscript(CallSid, 'vanessa', aiResponse);
+    callManager.addTranscript(CallSid, 'vanessa', turn.reply);
 
-    // Check if qualified for transfer
-    if (analysis.qualified && analysis.intent === 'interested') {
-      // Extract details
-      const details = aiService.extractDetails(call.transcript);
-      callManager.updateCallDetails(CallSid, details);
-      callManager.markQualified(CallSid, true, 'qualified_lead');
+    // Check if qualified for transfer - require a few exchanges first so we don't
+    // transfer on a single premature "yes".
+    const userTurns = updatedCall.transcript.filter(t => t.speaker === 'user').length;
+    const readyToTransfer = turn.qualified && turn.intent === 'interested' && userTurns >= 3;
 
-      // Check if we should transfer
-      const shouldTransfer = call.transcript.length >= 6; // After a few exchanges
-      
-      if (shouldTransfer && process.env.TRANSFER_PHONE_NUMBER) {
-        const transferMsg = "Great! Let me connect you with my colleague who can discuss the details and give you a fair offer. One moment please.";
-        twiml.say({ voice: 'Polly.Joanna' }, transferMsg);
-        
-        twiml.dial({
-          timeout: 30,
-          action: '/voice/transfer-complete'
-        }, process.env.TRANSFER_PHONE_NUMBER);
-        
-        res.type('text/xml');
-        return res.send(twiml.toString());
-      }
+    if (readyToTransfer && process.env.TRANSFER_PHONE_NUMBER) {
+      const transferMsg = "Great! Let me connect you with my colleague who can discuss the details and give you a fair offer. One moment please.";
+      twiml.say({ voice: 'Polly.Joanna' }, transferMsg);
+
+      twiml.dial({
+        timeout: 30,
+        action: '/voice/transfer-complete'
+      }, process.env.TRANSFER_PHONE_NUMBER);
+
+      res.type('text/xml');
+      return res.send(twiml.toString());
     }
 
     // Continue conversation
@@ -142,14 +146,14 @@ router.post('/process', async (req, res) => {
       speechModel: 'phone_call',
       enhanced: true
     });
-    
-    gather.say({ voice: 'Polly.Joanna' }, aiResponse);
-    
+
+    gather.say({ voice: 'Polly.Joanna' }, turn.reply);
+
     twiml.redirect('/voice/timeout');
 
     res.type('text/xml');
     res.send(twiml.toString());
-    
+
   } catch (error) {
     logger.error('Error processing speech', error);
     twiml.say("I apologize, I'm having trouble hearing you. Let me have someone call you back.");
@@ -166,7 +170,7 @@ router.post('/timeout', (req, res) => {
 
   const call = callManager.getCall(CallSid);
   if (call) {
-    twiml.say({ voice: 'Polly.Joanna' }, 
+    twiml.say({ voice: 'Polly.Joanna' },
       "I'm sorry, I didn't catch that. Let me have someone give you a call back. Have a great day!");
     twiml.hangup();
     callManager.endCall(CallSid, 'no_response');
@@ -186,7 +190,7 @@ router.post('/transfer-complete', (req, res) => {
   if (DialCallStatus === 'completed') {
     callManager.endCall(CallSid, 'transferred_successfully');
   } else {
-    twiml.say({ voice: 'Polly.Joanna' }, 
+    twiml.say({ voice: 'Polly.Joanna' },
       "I'm sorry, my colleague isn't available right now. We'll call you back shortly. Thank you!");
     callManager.endCall(CallSid, 'transfer_failed');
   }

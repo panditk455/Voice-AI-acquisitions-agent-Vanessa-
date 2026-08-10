@@ -226,6 +226,34 @@
     </div>
 
     <script>
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, c => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[c]));
+        }
+
+        function getApiKey() {
+            let key = sessionStorage.getItem('vanessaApiKey');
+            if (!key) {
+                key = prompt('Enter dashboard API key:') || '';
+                sessionStorage.setItem('vanessaApiKey', key);
+            }
+            return key;
+        }
+
+        async function apiFetch(url, options = {}) {
+            const response = await fetch(url, {
+                ...options,
+                headers: { ...options.headers, 'x-api-key': getApiKey() }
+            });
+
+            if (response.status === 401 || response.status === 503) {
+                sessionStorage.removeItem('vanessaApiKey');
+            }
+
+            return response;
+        }
+
         async function makeCall() {
             const phoneNumber = document.getElementById('phoneNumber').value.trim();
             if (!phoneNumber) {
@@ -234,7 +262,7 @@
             }
 
             try {
-                const response = await fetch('/dashboard/make-call', {
+                const response = await apiFetch('/dashboard/make-call', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ phoneNumber })
@@ -273,7 +301,7 @@
             }
 
             try {
-                const response = await fetch('/dashboard/batch-call', {
+                const response = await apiFetch('/dashboard/batch-call', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ phoneNumbers })
@@ -298,7 +326,7 @@
             resultsDiv.innerHTML = '<div class="loading">Loading results...</div>';
 
             try {
-                const response = await fetch('/dashboard/results');
+                const response = await apiFetch('/dashboard/results');
                 const data = await response.json();
 
                 if (!data.success) {
@@ -321,17 +349,17 @@
                 resultsDiv.innerHTML = data.results.map(call => `
                     <div class="result-item ${call.qualified ? 'qualified' : 'not-qualified'}">
                         <div class="result-header">
-                            <span class="phone-number">${call.phoneNumber}</span>
+                            <span class="phone-number">${escapeHtml(call.phoneNumber)}</span>
                             <span class="badge ${call.qualified ? 'qualified' : 'not-qualified'}">
                                 ${call.qualified ? '✓ Qualified' : '✗ Not Qualified'}
                             </span>
                         </div>
                         <div class="result-details">
-                            <strong>Intent:</strong> ${call.intent || 'unknown'} | 
-                            <strong>Duration:</strong> ${call.duration}s | 
-                            <strong>Time:</strong> ${new Date(call.startTime).toLocaleString()}
-                            ${call.details && Object.keys(call.details).length > 0 ? 
-                                `<br><strong>Details:</strong> ${JSON.stringify(call.details)}` : ''}
+                            <strong>Intent:</strong> ${escapeHtml(call.intent || 'unknown')} |
+                            <strong>Duration:</strong> ${escapeHtml(call.duration)}s |
+                            <strong>Time:</strong> ${escapeHtml(new Date(call.startTime).toLocaleString())}
+                            ${call.details && Object.keys(call.details).length > 0 ?
+                                `<br><strong>Details:</strong> ${escapeHtml(JSON.stringify(call.details))}` : ''}
                         </div>
                         ${call.transcript && call.transcript.length > 0 ? `
                             <div class="transcript">
@@ -339,7 +367,7 @@
                                 ${call.transcript.map(t => `
                                     <div class="transcript-item">
                                         <span class="transcript-speaker">${t.speaker === 'vanessa' ? 'Vanessa' : 'Customer'}:</span>
-                                        ${t.text}
+                                        ${escapeHtml(t.text)}
                                     </div>
                                 `).join('')}
                             </div>
